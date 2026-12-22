@@ -1057,7 +1057,10 @@ class CommandRouter:
             return RouteDecision(matched=True, tool_name="play_music", arguments=args)
 
         # Time & Date (narrow enough not to hijack general LLM questions like "what time period was...")
-        if re.search(r"\b(what(?:'s|\s+is)\s+the\s+time|current\s+time|tell\s+me\s+the\s+time)\b", stripped) or stripped == "time":
+        if re.search(
+            r"\b(what(?:'s|\s+is)\s+the\s+time|what\s+time\s+is\s+it|current\s+time|tell\s+me\s+the\s+time)\b",
+            stripped,
+        ) or stripped == "time":
             return RouteDecision(matched=True, tool_name="get_time")
         if re.search(r"\b(what(?:'s|\s+is)\s+(?:the\s+|today's\s+)?date|current\s+date|today's\s+date|tell\s+me\s+the\s+date)\b", stripped) or stripped == "date":
             return RouteDecision(matched=True, tool_name="get_date")

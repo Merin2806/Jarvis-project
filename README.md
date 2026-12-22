@@ -1,152 +1,255 @@
-# J.A.R.V.I.S. Voice Assistant
+# J.A.R.V.I.S. — Phase 1 Personal AI Assistant
 
-A Python-based voice assistant featuring a real-time **React Arc Reactor web HUD** (via Server-Sent Events) and an alternative **Tkinter desktop GUI** with a live microphone-reactive visualizer.
+A cross-platform (macOS & Windows, Linux-extensible) personal AI voice assistant inspired by Marvel's J.A.R.V.I.S., featuring:
 
-## Project Structure
+- Modular **FastAPI** backend with multi-subscriber **Server-Sent Events (SSE)**
+- Cross-platform **TTS** (`pyttsx3`: `nsss` on macOS, `sapi5` on Windows), **STT** (Google `en-IN` default + optional `faster-whisper`), and configurable **wake-word interface** (`openWakeWord` optional)
+- **Gemini** cloud AI integration (via `x-goog-api-key` header) plus optional local **Ollama** support
+- Context-aware conversation sessions with window trimming and rolling summaries
+- Persistent **SQLite** memory (`data/jarvis.db`) with parameterized SQL and secret filtering
+- Extensible **tool registry & command router** with argument validation and expiring confirmation workflows for sensitive actions
+- Preserved red/orange/amber/gold **React Arc Reactor Command Center HUD** with conversation log, streaming output, voice/mic indicators, backend-persisted settings, and confirmation dialogs
+- Preserved **Tkinter desktop visualizer** (`desktop/jarvisui.py`)
+
+---
+
+## Project Architecture
 
 ```text
 Jarvis-project/
-├── jarvis.py                    # Core voice assistant backend & SSE server (port 8000)
-├── jarvisui.py                  # Alternative Tkinter desktop GUI with live audio visualizer
-└── jarvis-ui/                   # React + Vite web frontend
-    ├── index.html
-    ├── package.json
-    ├── vite.config.js
-    └── src/
-        ├── App.jsx              # Renders JarvisCircle
-        ├── main.jsx             # React entry point
-        ├── index.css            # Global styles
-        ├── ArcReactor.jsx       # Unused cyan 2D Arc Reactor prototype (Framer Motion)
-        ├── Sphere.jsx           # Unused 3D energy core prototype (Three.js / R3F)
-        └── components/
-            ├── JarvisCircle.jsx # Active SVG Arc Reactor HUD with SSE client & waveforms
-            └── JarvisCircle.css # HUD animations, state styles & nebula/starfield backdrop
+├── backend/
+│   ├── main.py                      # Single entry point (FastAPI + uvicorn + optional CLI voice loop)
+│   ├── config.py                    # Centralized validated config (.env + env vars)
+│   ├── requirements.txt             # Core backend dependencies
+│   ├── requirements-desktop.txt     # Optional Tkinter visualizer deps
+│   ├── requirements-local-stt.txt   # Optional faster-whisper & openWakeWord deps
+│   ├── core/
+│   │   ├── assistant.py             # Main lifecycle orchestrator
+│   │   ├── command_router.py        # Tool registry, validation, confirmations, intent routing
+│   │   ├── conversation.py          # Isolated conversation sessions
+│   │   ├── event_manager.py         # Multi-subscriber SSE fan-out & standardized event schema
+│   │   ├── exceptions.py            # Structured exception hierarchy
+│   │   ├── logging_config.py        # Logging setup with secret redaction
+│   │   ├── personality.py           # Time-aware greetings & persona metadata
+│   │   └── platform_utils.py        # Centralized OS detection & user directories
+│   ├── voice/
+│   │   ├── audio_manager.py         # Audio device discovery & validated state machine
+│   │   ├── speech_to_text.py        # Google STT + optional faster-whisper provider
+│   │   ├── text_to_speech.py        # Reusable queued/interruptible pyttsx3 service
+│   │   └── wake_word.py             # openWakeWord interface with honest fallback reporting
+│   ├── intelligence/
+│   │   ├── llm.py                   # BaseLLMProvider, GeminiProvider, OllamaProvider, Disabled
+│   │   ├── prompts.py               # J.A.R.V.I.S. British persona system prompt
+│   │   └── context_manager.py       # History trimming, summarization & selective memory injection
+│   ├── memory/
+│   │   ├── database.py              # SQLite schema & thread-safe connection helper
+│   │   ├── conversation_memory.py   # Conversation & message persistence
+│   │   └── user_preferences.py      # Preferences & curated memories + secret filter
+│   ├── automation/
+│   │   ├── applications.py          # Cross-platform app launcher & URL validator
+│   │   ├── music.py                 # Cross-platform music discovery & playback
+│   │   ├── files.py                 # Scoped file helpers (delete gated by confirmation)
+│   │   └── system_control.py        # Time/date/platform info (no arbitrary shell execution)
+│   ├── integrations/
+│   │   ├── wikipedia_service.py     # Wikipedia search with word-boundary query cleaning
+│   │   ├── weather.py               # Unconfigured interface placeholder
+│   │   ├── calendar.py              # Unconfigured interface placeholder
+│   │   └── email.py                 # Unconfigured interface placeholder
+│   └── api/
+│       ├── events.py                # GET /events SSE stream
+│       └── routes.py                # REST API (/api/*)
+├── desktop/
+│   └── jarvisui.py                  # Alternative Tkinter GUI with live mic amplitude visualizer
+├── jarvis-ui/                       # React 19 + Vite 7 HUD frontend
+│   ├── .env.example
+│   └── src/
+│       ├── services/jarvisApi.js
+│       ├── hooks/{useJarvisEvents.js, useJarvisApi.js}
+│       ├── components/{JarvisCircle.jsx, JarvisCircle.css, Waveform.jsx, StatusIndicator.jsx, MicrophoneIndicator.jsx, MessageBubble.jsx}
+│       ├── panels/{ConversationPanel.jsx, SettingsPanel.jsx, ConfirmationPanel.jsx}
+│       ├── App.jsx
+│       └── App.css
+├── data/                            # Local SQLite database (gitignored: data/jarvis.db)
+├── tests/                           # Pytest suites (mocked — no mic or API key required)
+├── jarvis.py                        # Backward-compatible wrapper -> backend.main
+├── jarvisui.py                      # Backward-compatible wrapper -> desktop.jarvisui
+├── .env.example
+└── .gitignore
 ```
 
-## What Has Been Implemented
-
-### 1. Voice Assistant Backend (`jarvis.py`)
-- **Greeting (`greetMessage`)**: Greets the user with *Good Morning*, *Good Afternoon*, or *Good Evening* based on the local time.
-- **Text-to-Speech (`speak`)**: Uses `pyttsx3` (`sapi5` engine, first system voice, rate `180`).
-- **Speech Recognition (`takeCommand`)**: Listens via `SpeechRecognition` (`sr.Microphone`, `pause_threshold = 2`) and transcribes using Google Speech Recognition (`en-in` locale).
-- **Real-Time SSE Event Server**: Runs an HTTP server in a background daemon thread at `http://localhost:8000/events` with CORS enabled (`Access-Control-Allow-Origin: *`), keep-alive heartbeats, and a bounded queue (`maxsize=10`, dropping the oldest event when full). Emits JSON state updates:
-  - `idle`
-  - `listening`
-  - `processing` (includes recognized `query`)
-  - `speaking` (includes spoken `response`)
-
-#### Supported Voice Commands
-| Command Keyword | Action |
-| --- | --- |
-| `wikipedia` | Strips wake words and filler phrases (e.g., *jarvis*, *tell me about*, *what is*, *who is*, *search for*, *define*, *explain*), fetches a 2-sentence Wikipedia summary, cleans punctuation, and reads it out sentence by sentence. Handles disambiguation (uses the first option), missing pages, and connection errors. |
-| `open youtube` | Opens `https://www.youtube.com` in the default web browser. |
-| `open google` | Opens `https://www.google.com` in the default web browser. |
-| `time` | Speaks the current time (`HH:MM AM/PM`). |
-| `date` | Speaks the current date (`Month DD, YYYY`). |
-| `play music` | Lists files in the configured music directory and plays the first song via `os.startfile`. |
-| `open v s code` | Launches Visual Studio Code via `os.startfile`. |
-| `exit` or `quit` | Says `"Jarvis signing off. love you 3000"` and stops the assistant. |
-| *(anything else)* | Responds with `"Sorry, I did not understand that. Please try again."` |
-
-> **Note:** Email sending (`sendEmail` / `send jessy email`) is currently commented out in `jarvis.py` as a placeholder and is not yet implemented.
-
-### 2. React Web HUD (`jarvis-ui/`)
-- Built with **React 19** and **Vite 7**.
-- **Active Component (`JarvisCircle.jsx` & `JarvisCircle.css`)**:
-  - Connects to `http://localhost:8000/events` via `EventSource` to sync with the Python backend in real time.
-  - Multi-layered SVG Arc Reactor HUD with rotating/counter-rotating rings, segmented shields, glowing honeycomb core, concentric audio ripples, nebula glow, and starfield background.
-  - Dual horizontal SVG audio waveforms animated via `requestAnimationFrame`, adjusting amplitude and frequency across `idle`, `listening`, `processing`, and `speaking` states.
-  - Displays the user's transcribed command (`You: "..."`) and Jarvis's current status/response using `Orbitron` and `Share Tech Mono` fonts.
-  - Includes a handler for an `exit` state (though `jarvis.py` currently emits `speaking` and then `idle` on exit rather than `exit`).
-- **Additional UI Prototypes (not mounted in `App.jsx`)**:
-  - `ArcReactor.jsx`: Cyan 2D Arc Reactor using `framer-motion`.
-  - `Sphere.jsx`: 3D glowing sphere with counter-rotating torus rings using `three`, `@react-three/fiber`, and `@react-three/drei`.
-
-### 3. Desktop GUI (`jarvisui.py`)
-- Built with **Tkinter**, **NumPy**, and **sounddevice**.
-- Renders a 500×600 black window with concentric gold/red glow rings and a red inner core.
-- Streams live microphone amplitude via `sd.InputStream` to scale the outer circle and inner core in real time.
-- Imports and runs the voice loop from `jarvis.py` in a background thread, updates the on-screen status label (`Listening...`, `You: ...`, `Signing off...`), and closes the window 2 seconds after exiting.
-- Because it imports `jarvis.py`, the SSE server on port `8000` also starts automatically.
+---
 
 ## Prerequisites
 
-- **Python 3.8+**
-- **Node.js 18+ & npm** (for the React web HUD)
-- **Working microphone** and **internet connection** (required for Google Speech Recognition and Wikipedia queries)
-- **Windows** (recommended out of the box — see platform notes below)
+- **Python 3.10+** (tested on Python 3.11.8 on macOS arm64)
+- **Node.js 18+ & npm**
+- **Working microphone** (for voice input) and **internet connection** (for Google STT, Wikipedia, and Gemini)
 
-## Configuration & Platform Notes
+---
 
-Before running, check the following in `jarvis.py`:
+## Installation
 
-1. **Text-to-Speech Engine (`sapi5`)**:
-   - Line 82 initializes `pyttsx3.init('sapi5')`, which is Windows-only.
-   - On **macOS**, change it to `pyttsx3.init('nsss')` (or `pyttsx3.init()`).
-   - On **Linux**, change it to `pyttsx3.init('espeak')` (or `pyttsx3.init()`).
-2. **Hardcoded Windows Paths & `os.startfile`**:
-   - The `play music` command uses `C:\Users\Merin Joys\Music` and `os.startfile(...)`.
-   - The `open v s code` command uses `C:\Users\Merin Joys\AppData\Local\Programs\Microsoft VS Code\Code.exe` and `os.startfile(...)`.
-   - Update these paths to match your machine (and replace `os.startfile` if running on macOS/Linux).
-3. **Wikipedia User Agent**:
-   - Replace `contact@example.com` in `wikipedia.set_user_agent(...)` with your own contact info if desired.
-
-## Setup & Installation
-
-### 1. Install Python Dependencies
-
-From the project root:
+### macOS
 
 ```bash
-pip install pyttsx3 SpeechRecognition wikipedia pyaudio numpy sounddevice
+# Optional: create a virtual environment
+python3 -m venv .venv
+source .venv/bin/activate
+
+# Install PortAudio (needed by PyAudio if installing from source)
+brew install portaudio
+
+# Core backend dependencies
+pip install -r backend/requirements.txt
+
+# Optional: Tkinter desktop visualizer dependencies
+pip install -r backend/requirements-desktop.txt
+
+# Optional: offline STT / wake word (heavy downloads)
+# pip install -r backend/requirements-local-stt.txt
+
+# Frontend dependencies
+cd jarvis-ui && npm install && cd ..
 ```
 
-> **Tip:** `numpy` and `sounddevice` are only required for `jarvisui.py`. `pyaudio` is required for microphone capture via `SpeechRecognition`. On Windows, if `pip install pyaudio` fails, try `pip install pipwin && pipwin install pyaudio` or use a compatible Python wheel.
+### Windows 10 / 11 (PowerShell)
 
-### 2. Install Frontend Dependencies (for the React Web HUD)
+```powershell
+# Optional: create a virtual environment
+python -m venv .venv
+.venv\Scripts\Activate.ps1
 
+# Core backend dependencies
+pip install -r backend\requirements.txt
+
+# Optional: Tkinter desktop visualizer dependencies
+pip install -r backend\requirements-desktop.txt
+
+# Optional: offline STT / wake word (heavy downloads)
+# pip install -r backend\requirements-local-stt.txt
+
+# Frontend dependencies
+cd jarvis-ui; npm install; cd ..
+```
+
+---
+
+## Environment Configuration
+
+Copy `.env.example` to `.env` and adjust as needed (never commit `.env`!):
+
+### macOS
 ```bash
-cd jarvis-ui
-npm install
+cp .env.example .env
 ```
+
+### Windows (PowerShell)
+```powershell
+Copy-Item .env.example .env
+```
+
+### Key AI Provider Settings
+
+- **Gemini (default):**
+  ```env
+  JARVIS_LLM_PROVIDER=gemini
+  GEMINI_API_KEY=your-google-ai-studio-key
+  GEMINI_MODEL=gemini-2.5-flash
+  ```
+- **Local Ollama (optional):**
+  ```env
+  JARVIS_LLM_PROVIDER=ollama
+  OLLAMA_BASE_URL=http://localhost:11434
+  OLLAMA_MODEL=llama3.2
+  ```
+- **Commands-only mode:**
+  ```env
+  JARVIS_LLM_PROVIDER=none
+  ```
+
+Optional frontend override (`jarvis-ui/.env`):
+```env
+VITE_API_BASE_URL=http://localhost:8000
+```
+
+---
 
 ## How to Run
 
-### Option A: Voice Assistant + React Web HUD (Recommended)
-
-1. **Start the Python backend** (from the project root):
-   ```bash
-   python jarvis.py
-   ```
-   This starts the voice assistant loop and the SSE server at `http://localhost:8000/events`.
-
-2. **Start the React frontend** (in a second terminal):
-   ```bash
-   cd jarvis-ui
-   npm run dev
-   ```
-
-3. Open the local URL printed by Vite (typically `http://localhost:5173`) in your browser. The Arc Reactor HUD will automatically connect to `http://localhost:8000/events`.
-
-### Option B: Tkinter Desktop GUI
-
-Run from the project root:
+### 1. Start the Backend (API + SSE Server)
 
 ```bash
-python jarvisui.py
+# macOS
+python3 -m backend.main
+
+# Windows
+python -m backend.main
 ```
 
-This launches the Tkinter window with the live microphone volume visualizer and runs the voice assistant loop in the background. You can also optionally run `npm run dev` inside `jarvis-ui/` at the same time to view the React web HUD alongside it.
+Add `--voice-loop` if you also want continuous microphone listening in the terminal:
+```bash
+python3 -m backend.main --voice-loop
+```
 
-### Option C: CLI Voice Assistant Only
+### 2. Start the React Arc Reactor HUD (second terminal)
 
 ```bash
-python jarvis.py
+cd jarvis-ui
+npm run dev
 ```
 
-### Frontend Scripts (`jarvis-ui/`)
+Open the URL printed by Vite (typically `http://localhost:5173`).
 
-- `npm run dev` — Start the Vite development server
-- `npm run build` — Build the production bundle
-- `npm run preview` — Preview the production build locally
-- `npm run lint` — Run ESLint
+### 3. Alternative: Tkinter Desktop Visualizer
+
+```bash
+# macOS
+python3 desktop/jarvisui.py
+
+# Windows
+python desktop\jarvisui.py
+```
+
+---
+
+## Supported Commands & Safety
+
+- **Information:** current time, current date, Wikipedia search (word-boundary filler cleanup).
+- **Browser & Apps:** open YouTube, open Google, open Google Chrome, open default browser, open Visual Studio Code, plus any custom apps configured via `JARVIS_APP_PATHS`.
+- **Music:** play music (or play music `<track name>`) from `JARVIS_MUSIC_DIR` (defaults to `~/Music`).
+- **Memory:** `"Remember that ..."`, `"What do you remember?"`, `"Forget everything"` (requires confirmation). Secrets (passwords, API keys, tokens) are rejected automatically.
+- **Controls:** stop speaking, new/reset conversation, exit/quit.
+- **Sensitive actions (always confirmation-gated):** `delete_file` and `send_email` never execute until explicitly confirmed with an expiring single-use confirmation ID. Unrestricted shell execution is intentionally not exposed.
+- **Natural-language fallback:** anything not matched by a tool is routed to the configured LLM (Gemini or Ollama) with bounded conversation history and relevant memories.
+
+---
+
+## Running Tests & Builds
+
+```bash
+# Backend pytest suite (no mic or API keys required)
+python3 -m pytest -v
+
+# Frontend lint & production build
+cd jarvis-ui && npm run lint && npm run build
+```
+
+---
+
+## Microphone Permissions & Troubleshooting
+
+- **macOS:** Grant microphone access under **System Settings → Privacy & Security → Microphone** for your terminal / IDE.
+- **Windows:** Enable microphone access under **Settings → Privacy & security → Microphone**.
+- **Voice differences:** Exact `pyttsx3` voice names differ across OSes (e.g., *Daniel (English (UK))* on macOS vs. *George* on Windows). Override with `JARVIS_TTS_VOICE` or in the HUD **Settings** panel.
+- **Editor shows unresolved imports:** Point your editor's Python interpreter to the environment where `backend/requirements.txt` is installed (e.g., `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3` on macOS).
+- **Wake word unavailable:** Acoustic wake-word detection uses `openWakeWord` (optional). When not installed, the Settings panel explicitly reports it as unavailable while the **Speak** button and text input remain fully functional.
+- **Gemini errors:** Verify `GEMINI_API_KEY` is set in `.env` and restart the backend. Keys are sent via the `x-goog-api-key` header and never exposed to the frontend or logs.
+
+---
+
+## Known Limitations
+
+- Real Windows 10/11 hardware verification was not performed on this macOS development host (Windows code paths are verified with mocked unit tests).
+- Acoustic barge-in depends on local hardware/echo cancellation; speaker output may interfere without headphones.
+- Weather, Calendar, and Email integrations provide honest unconfigured interfaces until external API/SMTP credentials are wired in.
+- Backup checkpoint before Phase 1 changes is tagged as `backup-pre-phase1` in Git.

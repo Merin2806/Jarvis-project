@@ -1,0 +1,3 @@
+# Optional dependencies for the Tkinter desktop visualizer (desktop/jarvisui.py)
+numpy>=1.24.0
+sounddevice>=0.4.6

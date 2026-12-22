@@ -1,0 +1,4 @@
+# Optional heavy dependencies for local STT and wake-word detection.
+# Install only if you want offline Whisper transcription or openWakeWord monitoring.
+faster-whisper>=1.0.0
+openwakeword>=0.6.0

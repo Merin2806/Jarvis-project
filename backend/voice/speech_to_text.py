@@ -473,6 +473,18 @@ class OpenAIWhisperSTTProvider(BaseSTTProvider):
 
             pcm = np.frombuffer(audio_data.get_raw_data(convert_rate=16000, convert_width=2), dtype=np.int16)
             samples = pcm.astype(np.float32) / 32768.0
+            # Gate out pure silence / low-energy noise to prevent classic Whisper hallucinations (e.g. "you").
+            from backend.voice.audio_manager import EnergyVAD
+
+            if not EnergyVAD(energy_threshold=0.012).has_voice_activity(samples, sample_rate=16000):
+                return TranscriptResult(
+                    text="",
+                    status="silence",
+                    language=language,
+                    provider=self.name,
+                    mode_used="offline",
+                    error="No voice activity detected above noise floor.",
+                )
             result = self._model.transcribe(samples, language=lang_code, fp16=False)
             text = str(result.get("text", "")).strip()
             if not text:

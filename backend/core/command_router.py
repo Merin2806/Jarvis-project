@@ -15,7 +15,12 @@ from backend.automation.files import delete_file_safely
 from backend.automation.music import MusicPlayer
 from backend.automation.system_control import get_current_date_text, get_current_time_text
 from backend.core.exceptions import ApplicationNotFoundError, JarvisError, MusicLibraryError
+from backend.integrations.briefing import DailyBriefingService
+from backend.integrations.calendar import CalendarService
 from backend.integrations.email import EmailService
+from backend.integrations.news import NewsService
+from backend.integrations.reminders import ReminderService
+from backend.integrations.weather import WeatherService
 from backend.integrations.wikipedia_service import WikipediaService
 from backend.memory.user_preferences import UserMemoryRepository
 
@@ -287,6 +292,11 @@ def build_default_registry(
     wikipedia_service: WikipediaService,
     email_service: EmailService | None = None,
     memory_repo: UserMemoryRepository | None = None,
+    weather_service: WeatherService | None = None,
+    news_service: NewsService | None = None,
+    calendar_service: CalendarService | None = None,
+    reminder_service: ReminderService | None = None,
+    briefing_service: DailyBriefingService | None = None,
     on_clear_conversations: Callable[[], int] | None = None,
 ) -> ToolRegistry:
     """Register all migrated J.A.R.V.I.S. commands and guarded sensitive actions."""
@@ -595,6 +605,238 @@ def build_default_registry(
         )
     )
 
+    # --- Real-time intelligence tools ---
+    if weather_service is not None:
+        def _weather_handler(args: dict[str, Any]) -> ToolExecutionResult:
+            day_offset = int(args.get("day_offset", 0))
+            report = weather_service.get_weather(args.get("city"))
+            return ToolExecutionResult(
+                success=report.success,
+                tool_name="get_weather",
+                message=report.to_speech_summary(day_offset=day_offset),
+                data=report.to_dict(),
+            )
+
+        registry.register(
+            ToolSpec(
+                name="get_weather",
+                description="Fetch live weather conditions and forecast via Open-Meteo.",
+                category="info",
+                parameters=(
+                    ToolParameter("city", "str", False, "City name (defaults to configured city)"),
+                    ToolParameter("day_offset", "int", False, "0 for today, 1 for tomorrow"),
+                ),
+                handler=_weather_handler,
+            )
+        )
+
+    if news_service is not None:
+        def _news_handler(args: dict[str, Any]) -> ToolExecutionResult:
+            category = str(args.get("category", "top"))
+            report = news_service.get_headlines(category, limit=5)
+            return ToolExecutionResult(
+                success=report.success,
+                tool_name="get_news",
+                message=report.to_speech_summary(max_items=4),
+                data=report.to_dict(),
+            )
+
+        registry.register(
+            ToolSpec(
+                name="get_news",
+                description="Fetch live news headlines by category.",
+                category="info",
+                parameters=(
+                    ToolParameter("category", "str", False, "News category (top, india, maharashtra, mumbai, world, technology, ai, science, business, sports)"),
+                ),
+                handler=_news_handler,
+            )
+        )
+
+    if calendar_service is not None:
+        def _list_cal_handler(args: dict[str, Any]) -> ToolExecutionResult:
+            day_offset = args.get("day_offset")
+            if day_offset is not None:
+                events = calendar_service.list_events_for_day(int(day_offset))
+                label = "today" if int(day_offset) == 0 else "tomorrow" if int(day_offset) == 1 else f"day +{day_offset}"
+            else:
+                events = calendar_service.list_upcoming_events(limit=10).events or []
+                label = "upcoming"
+            if not events:
+                return ToolExecutionResult(
+                    success=True,
+                    tool_name="list_calendar_events",
+                    message=f"You have no {label} events on your calendar.",
+                    data={"events": []},
+                )
+            summary = "; ".join(e.title for e in events[:5])
+            return ToolExecutionResult(
+                success=True,
+                tool_name="list_calendar_events",
+                message=f"You have {len(events)} {label} event(s): {summary}.",
+                data={"events": [e.to_dict() for e in events]},
+            )
+
+        def _delete_cal_handler(args: dict[str, Any]) -> ToolExecutionResult:
+            deleted = calendar_service.delete_event(int(args["event_id"]))
+            return ToolExecutionResult(
+                success=deleted,
+                tool_name="delete_calendar_event",
+                message="Calendar event deleted." if deleted else "Calendar event not found.",
+                data={"deleted": deleted, "event_id": args["event_id"]},
+            )
+
+        registry.register(
+            ToolSpec(
+                name="list_calendar_events",
+                description="List today's, tomorrow's, or upcoming calendar events.",
+                category="info",
+                parameters=(ToolParameter("day_offset", "int", False, "0 today, 1 tomorrow"),),
+                handler=_list_cal_handler,
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="delete_calendar_event",
+                description="Delete a calendar event (requires confirmation).",
+                category="sensitive",
+                parameters=(ToolParameter("event_id", "int", True, "Event ID"),),
+                requires_confirmation=True,
+                confirmation_template="I am about to delete calendar event #{event_id}. Shall I proceed?",
+                handler=_delete_cal_handler,
+            )
+        )
+
+    if reminder_service is not None:
+        def _create_rem_handler(args: dict[str, Any]) -> ToolExecutionResult:
+            rem = reminder_service.create_reminder(
+                title=args["title"],
+                due_at=args["due_at"],
+                recurrence_rule=args.get("recurrence_rule"),
+            )
+            when_str = reminder_service.format_due_local(rem)
+            recur = f" ({rem.recurrence_rule})" if rem.recurrence_rule else ""
+            return ToolExecutionResult(
+                success=True,
+                tool_name="create_reminder",
+                message=f"Reminder set: '{rem.title}' for {when_str}{recur}.",
+                data=rem.to_dict(),
+            )
+
+        def _list_rem_handler(_args: dict[str, Any]) -> ToolExecutionResult:
+            items = reminder_service.list_pending()
+            if not items:
+                return ToolExecutionResult(
+                    success=True,
+                    tool_name="list_reminders",
+                    message="You have no pending reminders.",
+                    data={"reminders": []},
+                )
+            summary = "; ".join(
+                f"{r.title} ({reminder_service.format_due_local(r)})" for r in items[:5]
+            )
+            return ToolExecutionResult(
+                success=True,
+                tool_name="list_reminders",
+                message=f"You have {len(items)} pending reminder(s): {summary}.",
+                data={"reminders": [r.to_dict() for r in items]},
+            )
+
+        def _complete_rem_handler(args: dict[str, Any]) -> ToolExecutionResult:
+            match_text = args["query"].lower()
+            for r in reminder_service.list_pending():
+                if match_text in r.title.lower():
+                    done = reminder_service.complete_reminder(r.id)
+                    return ToolExecutionResult(
+                        success=True,
+                        tool_name="complete_reminder",
+                        message=f"Marked reminder '{r.title}' as completed.",
+                        data=done.to_dict() if done else {},
+                    )
+            return ToolExecutionResult(
+                success=False,
+                tool_name="complete_reminder",
+                message=f"Could not find a pending reminder matching '{args['query']}'.",
+            )
+
+        def _snooze_rem_handler(args: dict[str, Any]) -> ToolExecutionResult:
+            minutes = int(args.get("minutes", 15))
+            items = reminder_service.list_pending()
+            if not items:
+                return ToolExecutionResult(
+                    success=False,
+                    tool_name="snooze_reminder",
+                    message="There are no pending reminders to snooze.",
+                )
+            target = items[0]
+            snoozed = reminder_service.snooze_reminder(target.id, minutes=minutes)
+            return ToolExecutionResult(
+                success=True,
+                tool_name="snooze_reminder",
+                message=f"Snoozed '{target.title}' for {minutes} minutes.",
+                data=snoozed.to_dict() if snoozed else {},
+            )
+
+        registry.register(
+            ToolSpec(
+                name="create_reminder",
+                description="Create a persistent reminder with optional recurrence.",
+                category="info",
+                parameters=(
+                    ToolParameter("title", "str", True, "Reminder title"),
+                    ToolParameter("due_at", "str", True, "Natural-language due date/time"),
+                    ToolParameter("recurrence_rule", "str", False, "daily, weekly, weekdays, monthly"),
+                ),
+                handler=_create_rem_handler,
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="list_reminders",
+                description="List pending and missed reminders.",
+                category="info",
+                handler=_list_rem_handler,
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="complete_reminder",
+                description="Mark a matching pending reminder as completed.",
+                category="info",
+                parameters=(ToolParameter("query", "str", True, "Reminder title substring"),),
+                handler=_complete_rem_handler,
+            )
+        )
+        registry.register(
+            ToolSpec(
+                name="snooze_reminder",
+                description="Snooze the most urgent reminder.",
+                category="info",
+                parameters=(ToolParameter("minutes", "int", False, "Snooze duration in minutes"),),
+                handler=_snooze_rem_handler,
+            )
+        )
+
+    if briefing_service is not None:
+        def _briefing_handler(args: dict[str, Any]) -> ToolExecutionResult:
+            brief = briefing_service.generate(city=args.get("city"))
+            return ToolExecutionResult(
+                success=True,
+                tool_name="daily_briefing",
+                message=brief.summary_text,
+                data=brief.to_dict(),
+            )
+
+        registry.register(
+            ToolSpec(
+                name="daily_briefing",
+                description="Generate a daily briefing combining weather, calendar, reminders, and news.",
+                category="info",
+                parameters=(ToolParameter("city", "str", False, "Optional city for weather"),),
+                handler=_briefing_handler,
+            )
+        )
+
     return registry
 
 
@@ -654,6 +896,102 @@ class CommandRouter:
                 tool_name="delete_file",
                 arguments={"path": del_match.group(1).strip().strip("\"'")},
             )
+
+        # Daily briefing
+        if self.registry.get("daily_briefing") and re.search(
+            r"\b(daily\s+briefing|morning\s+briefing|my\s+briefing|give\s+me\s+(?:a|my)\s+briefing)\b",
+            stripped,
+        ):
+            return RouteDecision(matched=True, tool_name="daily_briefing")
+
+        # Reminders
+        if self.registry.get("list_reminders") and re.search(
+            r"\b(what\s+reminders|list\s+reminders|show\s+(?:my\s+)?reminders|my\s+reminders|pending\s+reminders)\b",
+            stripped,
+        ):
+            return RouteDecision(matched=True, tool_name="list_reminders")
+
+        if self.registry.get("snooze_reminder") and "snooze" in stripped:
+            min_match = re.search(r"(\d+)\s*(?:minute|min)", stripped)
+            minutes = int(min_match.group(1)) if min_match else 15
+            return RouteDecision(matched=True, tool_name="snooze_reminder", arguments={"minutes": minutes})
+
+        if self.registry.get("complete_reminder"):
+            comp_match = re.search(r"\bmark\s+(?:my\s+)?(.+?)(?:\s+reminder)?\s+(?:as\s+)?(?:done|completed?)\b", stripped)
+            if comp_match:
+                return RouteDecision(
+                    matched=True,
+                    tool_name="complete_reminder",
+                    arguments={"query": comp_match.group(1).strip()},
+                )
+
+        if self.registry.get("create_reminder"):
+            rem_match = re.match(r"^(?:please\s+)?remind\s+me\s+(.+)$", stripped)
+            if rem_match:
+                body = rem_match.group(1).strip()
+                recurrence = None
+                if "every day" in body or "daily" in body:
+                    recurrence = "daily"
+                    body = re.sub(r"\b(every\s+day|daily)\b", " ", body).strip()
+                elif "every weekday" in body or "weekdays" in body:
+                    recurrence = "weekdays"
+                    body = re.sub(r"\b(every\s+weekday|weekdays)\b", " ", body).strip()
+                elif re.search(r"\bevery\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week)\b", body):
+                    recurrence = "weekly"
+                elif "monthly" in body or "every month" in body:
+                    recurrence = "monthly"
+
+                time_match = re.search(
+                    r"\b((?:tomorrow|today|next\s+\w+|every\s+\w+)\s+(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?|"
+                    r"at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|"
+                    r"in\s+\d+\s*(?:minutes?|mins?|hours?|hrs?)|"
+                    r"tomorrow|every\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b",
+                    body,
+                )
+                if time_match:
+                    due_str = time_match.group(1).strip()
+                    title = (body[: time_match.start()] + " " + body[time_match.end() :]).strip()
+                    title = re.sub(r"^\s*to\s+", "", title).strip()
+                    title = re.sub(r"\s+to\s*$", "", title).strip()
+                    title = re.sub(r"\s+", " ", title).strip() or "Reminder"
+                    args: dict[str, Any] = {"title": title, "due_at": due_str}
+                    if recurrence:
+                        args["recurrence_rule"] = recurrence
+                    return RouteDecision(matched=True, tool_name="create_reminder", arguments=args)
+
+        # Calendar queries
+        if self.registry.get("list_calendar_events") and re.search(
+            r"\b(calendar|meetings?|schedule|events?)\b",
+            stripped,
+        ):
+            args = {}
+            if "tomorrow" in stripped:
+                args["day_offset"] = 1
+            elif "today" in stripped:
+                args["day_offset"] = 0
+            return RouteDecision(matched=True, tool_name="list_calendar_events", arguments=args)
+
+        # Weather
+        if self.registry.get("get_weather") and re.search(r"\b(weather|temperature|forecast|rain)\b", stripped):
+            args = {}
+            if "tomorrow" in stripped:
+                args["day_offset"] = 1
+            city_match = re.search(r"\bin\s+([a-zA-Z][a-zA-Z\s]{1,30}?)(?:\s+(?:today|tomorrow|right now|now))?[?.!]*$", stripped)
+            if city_match:
+                args["city"] = city_match.group(1).strip()
+            return RouteDecision(matched=True, tool_name="get_weather", arguments=args)
+
+        # News
+        if self.registry.get("get_news") and re.search(
+            r"\b(news|headlines|latest\s+(?:tech|technology|ai|world|india|sports|business)\s+updates?|happening\s+in\s+the\s+world)\b",
+            stripped,
+        ):
+            category = "top"
+            for candidate in ("navi mumbai", "mumbai", "maharashtra", "india", "technology", "tech", "ai", "science", "business", "sports", "world"):
+                if re.search(r"\b" + re.escape(candidate) + r"\b", stripped):
+                    category = "technology" if candidate == "tech" else "mumbai" if candidate == "navi mumbai" else candidate
+                    break
+            return RouteDecision(matched=True, tool_name="get_news", arguments={"category": category})
 
         # Wikipedia
         if "wikipedia" in stripped:

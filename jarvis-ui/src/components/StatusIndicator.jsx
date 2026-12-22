@@ -3,6 +3,7 @@ const LABELS = {
   idle: "Idle",
   wake_word_detected: "Wake Word Detected",
   listening: "Listening",
+  transcribing: "Transcribing",
   processing: "Processing",
   thinking: "Thinking",
   tool_executing: "Executing Tool",

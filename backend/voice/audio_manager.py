@@ -1,11 +1,15 @@
-"""Audio device discovery and validated voice state machine."""
+"""Audio device discovery, single-stream mic lock, pure-NumPy VAD, and voice state machine."""
 
 from __future__ import annotations
 
 import logging
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
+from typing import Iterator
+
+import numpy as np
 
 logger = logging.getLogger("jarvis.voice.audio")
 
@@ -16,6 +20,7 @@ class AudioState(str, Enum):
     IDLE = "idle"
     WAKE_WORD_DETECTED = "wake_word_detected"
     LISTENING = "listening"
+    TRANSCRIBING = "transcribing"
     PROCESSING = "processing"
     THINKING = "thinking"
     SPEAKING = "speaking"
@@ -29,6 +34,7 @@ VALID_AUDIO_TRANSITIONS: dict[AudioState, frozenset[AudioState]] = {
             AudioState.IDLE,
             AudioState.WAKE_WORD_DETECTED,
             AudioState.LISTENING,
+            AudioState.TRANSCRIBING,
             AudioState.PROCESSING,
             AudioState.THINKING,
             AudioState.SPEAKING,
@@ -36,13 +42,21 @@ VALID_AUDIO_TRANSITIONS: dict[AudioState, frozenset[AudioState]] = {
         }
     ),
     AudioState.WAKE_WORD_DETECTED: frozenset(
-        {AudioState.LISTENING, AudioState.IDLE, AudioState.ERROR}
+        {AudioState.LISTENING, AudioState.SPEAKING, AudioState.IDLE, AudioState.ERROR}
     ),
     AudioState.LISTENING: frozenset(
         {
+            AudioState.TRANSCRIBING,
             AudioState.PROCESSING,
             AudioState.IDLE,
             AudioState.INTERRUPTED,
+            AudioState.ERROR,
+        }
+    ),
+    AudioState.TRANSCRIBING: frozenset(
+        {
+            AudioState.PROCESSING,
+            AudioState.IDLE,
             AudioState.ERROR,
         }
     ),
@@ -94,7 +108,6 @@ class AudioStateMachine:
             return target in VALID_AUDIO_TRANSITIONS[self._state]
 
     def transition(self, target: AudioState) -> AudioState:
-        """Transition to ``target`` if valid; otherwise log warning and return current state."""
         with self._lock:
             allowed = VALID_AUDIO_TRANSITIONS[self._state]
             if target not in allowed:
@@ -109,10 +122,50 @@ class AudioStateMachine:
             return self._state
 
     def force(self, target: AudioState) -> AudioState:
-        """Force a state transition (used during hard reset or shutdown)."""
         with self._lock:
             self._state = target
             return self._state
+
+
+class EnergyVAD:
+    """Cross-platform pure-NumPy RMS voice activity detector (no C compilation required)."""
+
+    def __init__(self, energy_threshold: float = 0.015, frame_ms: int = 30) -> None:
+        self.energy_threshold = max(0.001, float(energy_threshold))
+        self.frame_ms = max(10, int(frame_ms))
+
+    @staticmethod
+    def compute_rms(samples: np.ndarray) -> float:
+        if samples.size == 0:
+            return 0.0
+        arr = samples.astype(np.float32)
+        if np.issubdtype(samples.dtype, np.integer):
+            peak = float(np.iinfo(samples.dtype).max)
+            arr = arr / peak
+        return float(np.sqrt(np.mean(np.square(arr))))
+
+    def is_speech(self, samples: np.ndarray) -> bool:
+        return self.compute_rms(samples) >= self.energy_threshold
+
+    def normalize(self, samples: np.ndarray, target_peak: float = 0.9) -> np.ndarray:
+        if samples.size == 0:
+            return samples
+        arr = samples.astype(np.float32)
+        if np.issubdtype(samples.dtype, np.integer):
+            arr = arr / float(np.iinfo(samples.dtype).max)
+        peak = float(np.max(np.abs(arr)))
+        if peak < 1e-5:
+            return arr
+        return np.clip(arr * (target_peak / peak), -1.0, 1.0)
+
+    def has_voice_activity(self, samples: np.ndarray, sample_rate: int = 16000) -> bool:
+        frame_size = max(1, int(sample_rate * self.frame_ms / 1000))
+        if samples.size < frame_size:
+            return self.is_speech(samples)
+        for offset in range(0, samples.size - frame_size + 1, frame_size):
+            if self.is_speech(samples[offset : offset + frame_size]):
+                return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -127,7 +180,39 @@ class AudioDevice:
 
 
 class AudioManager:
-    """Cross-platform audio device enumeration and availability checks."""
+    """Cross-platform audio device enumeration and single-stream microphone coordinator."""
+
+    def __init__(self, *, vad: EnergyVAD | None = None) -> None:
+        self._mic_lock = threading.Lock()
+        self._active_owner: str | None = None
+        self.vad = vad or EnergyVAD()
+
+    @property
+    def active_mic_owner(self) -> str | None:
+        return self._active_owner
+
+    @contextmanager
+    def acquire_microphone(
+        self,
+        owner: str,
+        *,
+        blocking: bool = True,
+        timeout: float = 5.0,
+    ) -> Iterator[bool]:
+        """Serialize microphone access so wake-word monitoring and STT never collide."""
+        acquired = (
+            self._mic_lock.acquire(timeout=timeout)
+            if blocking
+            else self._mic_lock.acquire(blocking=False)
+        )
+        if acquired:
+            self._active_owner = owner
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._active_owner = None
+                self._mic_lock.release()
 
     def list_input_devices(self) -> list[AudioDevice]:
         devices: list[AudioDevice] = []
@@ -154,7 +239,6 @@ class AudioManager:
         except Exception as exc:
             logger.warning("PyAudio input device listing failed: %s", exc)
 
-        # Optional fallback via sounddevice
         try:
             import sounddevice as sd
 

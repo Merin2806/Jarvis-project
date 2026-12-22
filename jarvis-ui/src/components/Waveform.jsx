@@ -20,7 +20,7 @@ export default function Waveform({ state }) {
       } else if (state === "listening" || state === "wake_word_detected") {
         maxAmp = 9 + Math.sin(phase) * 3;
         freq = 0.045;
-      } else if (state === "processing" || state === "thinking" || state === "tool_executing") {
+      } else if (state === "processing" || state === "transcribing" || state === "thinking" || state === "tool_executing") {
         maxAmp = 4 + Math.sin(phase * 1.5) * 2;
         freq = 0.12;
       } else if (state === "confirmation_required") {

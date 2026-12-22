@@ -19,10 +19,20 @@ class EventType(str, Enum):
     IDLE = "idle"
     WAKE_WORD_DETECTED = "wake_word_detected"
     LISTENING = "listening"
+    TRANSCRIBING = "transcribing"
     PROCESSING = "processing"
     THINKING = "thinking"
     SPEAKING = "speaking"
     INTERRUPTED = "interrupted"
+    STT_PROVIDER_CHANGED = "stt_provider_changed"
+    OFFLINE_MODE_ACTIVE = "offline_mode_active"
+    WEATHER_UPDATED = "weather_updated"
+    NEWS_UPDATED = "news_updated"
+    CALENDAR_UPDATED = "calendar_updated"
+    REMINDER_CREATED = "reminder_created"
+    REMINDER_DUE = "reminder_due"
+    REMINDER_COMPLETED = "reminder_completed"
+    NOTIFICATION = "notification"
     TOOL_EXECUTING = "tool_executing"
     CONFIRMATION_REQUIRED = "confirmation_required"
     TOOL_COMPLETED = "tool_completed"
@@ -125,6 +135,7 @@ class EventManager:
             EventType.IDLE.value,
             EventType.WAKE_WORD_DETECTED.value,
             EventType.LISTENING.value,
+            EventType.TRANSCRIBING.value,
             EventType.PROCESSING.value,
             EventType.THINKING.value,
             EventType.SPEAKING.value,

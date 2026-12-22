@@ -20,7 +20,13 @@ from backend.core.conversation import ConversationManager
 from backend.core.event_manager import EventManager, EventType
 from backend.core.exceptions import TTSError, TTSInitializationError
 from backend.core.personality import EXIT_MESSAGE, get_greeting
+from backend.integrations.briefing import DailyBriefingService
+from backend.integrations.calendar import CalendarService
 from backend.integrations.email import EmailService
+from backend.integrations.news import NewsService
+from backend.integrations.notifications import NotificationService
+from backend.integrations.reminders import Reminder, ReminderService
+from backend.integrations.weather import WeatherService
 from backend.integrations.wikipedia_service import WikipediaService
 from backend.intelligence.context_manager import ContextManager
 from backend.intelligence.llm import BaseLLMProvider, create_llm_provider
@@ -28,7 +34,13 @@ from backend.memory.conversation_memory import ConversationMemoryRepository
 from backend.memory.database import JarvisDatabase
 from backend.memory.user_preferences import UserMemoryRepository
 from backend.voice.audio_manager import AudioManager, AudioState, AudioStateMachine
-from backend.voice.speech_to_text import BaseSTTProvider, TranscriptResult, create_stt_provider
+from backend.voice.speech_to_text import (
+    BaseSTTProvider,
+    GoogleSTTProvider,
+    STTManager,
+    TranscriptResult,
+    create_offline_stt_provider,
+)
 from backend.voice.text_to_speech import TextToSpeechService
 from backend.voice.wake_word import WakeWordManager
 
@@ -85,6 +97,12 @@ class JarvisAssistant:
         music_player: MusicPlayer | None = None,
         wikipedia_service: WikipediaService | None = None,
         email_service: EmailService | None = None,
+        weather_service: WeatherService | None = None,
+        news_service: NewsService | None = None,
+        calendar_service: CalendarService | None = None,
+        reminder_service: ReminderService | None = None,
+        notification_service: NotificationService | None = None,
+        briefing_service: DailyBriefingService | None = None,
     ) -> None:
         self.config = config
         self.events = event_manager or EventManager()
@@ -110,10 +128,30 @@ class JarvisAssistant:
         )
         self.tts.set_state_callback(self._on_tts_state_change)
 
-        self.stt = stt_provider or create_stt_provider(str(self._settings["stt_provider"]))
+        offline_stt = create_offline_stt_provider(
+            str(self._settings["offline_stt_provider"]),
+            model_size=str(self._settings["whisper_model"]),
+            model_dir=config.whisper_model_dir,
+            device=config.whisper_device,
+            compute_type=config.whisper_compute_type,
+        )
+        self.stt_manager = STTManager(
+            mode=str(self._settings["stt_mode"]),
+            online_provider=stt_provider or GoogleSTTProvider(),
+            offline_provider=offline_stt,
+            audio_manager=self.audio_manager,
+            on_provider_change=self._on_stt_provider_change,
+        )
+        self.stt: Any = stt_provider if stt_provider is not None else self.stt_manager
+
         self.wake_word = wake_word_manager or WakeWordManager(
             enabled=bool(self._settings["wake_word_enabled"]),
             wake_word=str(self._settings["wake_word"]),
+            model_path=config.wake_word_model_path,
+            threshold=float(self._settings["wake_word_threshold"]),
+            activation_timeout=float(self._settings["wake_word_timeout"]),
+            mic_index=self._settings["mic_index"],
+            audio_manager=self.audio_manager,
         )
         self.wake_word.set_callback(self._on_wake_word_detected)
 
@@ -136,12 +174,57 @@ class JarvisAssistant:
         self.music_player = music_player or MusicPlayer(music_dir=config.music_dir)
         self.wikipedia = wikipedia_service or WikipediaService()
         self.email_service = email_service or EmailService()
+        self.weather = weather_service or WeatherService(
+            default_city=str(self._settings["weather_default_city"]),
+            default_timezone=config.timezone,
+            cache_ttl_seconds=config.weather_cache_ttl,
+        )
+        self.news = news_service or NewsService(
+            provider=config.news_provider,
+            news_api_key=config.news_api_key,
+            gnews_api_key=config.gnews_api_key,
+            cache_ttl_seconds=config.news_cache_ttl,
+        )
+        self.calendar = calendar_service or CalendarService(
+            db=self.db,
+            timezone=config.timezone,
+            google_enabled=config.google_calendar_enabled,
+            google_credentials_path=config.google_calendar_credentials_path,
+            microsoft_enabled=config.microsoft_calendar_enabled,
+        )
+        self.notifications = notification_service or NotificationService(
+            event_manager=self.events,
+            db=self.db,
+            speak_callback=lambda msg: self.speak(msg, async_mode=True),
+            timezone=config.timezone,
+            desktop_enabled=bool(self._settings["desktop_notifications_enabled"]),
+            voice_enabled=bool(self._settings["voice_notifications_enabled"]),
+            quiet_start=config.notification_quiet_start,
+            quiet_end=config.notification_quiet_end,
+        )
+        self.reminders = reminder_service or ReminderService(
+            db=self.db,
+            timezone=config.timezone,
+            enabled=bool(self._settings["reminders_enabled"]),
+            on_due=self._on_reminder_due,
+        )
+        self.briefing = briefing_service or DailyBriefingService(
+            weather_service=self.weather,
+            news_service=self.news,
+            calendar_service=self.calendar,
+            reminder_service=self.reminders,
+        )
         self.tool_registry = build_default_registry(
             app_launcher=self.app_launcher,
             music_player=self.music_player,
             wikipedia_service=self.wikipedia,
             email_service=self.email_service,
             memory_repo=self.memory_repo,
+            weather_service=self.weather,
+            news_service=self.news,
+            calendar_service=self.calendar,
+            reminder_service=self.reminders,
+            briefing_service=self.briefing,
             on_clear_conversations=self.conversation_repo.clear_all_conversations,
         )
         self.router = CommandRouter(self.tool_registry)
@@ -186,13 +269,22 @@ class JarvisAssistant:
             "tts_rate": _pref_int("tts_rate", config.tts_rate),
             "tts_volume": _pref_float("tts_volume", config.tts_volume),
             "tts_voice": prefs.get("tts_voice", config.tts_voice) or None,
+            "stt_mode": prefs.get("stt_mode", config.stt_mode),
             "stt_provider": prefs.get("stt_provider", config.stt_provider),
+            "offline_stt_provider": prefs.get("offline_stt_provider", config.offline_stt_provider),
+            "whisper_model": prefs.get("whisper_model", config.whisper_model),
             "stt_language": prefs.get("stt_language", config.stt_language),
             "mic_index": mic_index,
             "wake_word_enabled": _pref_bool("wake_word_enabled", config.wake_word_enabled),
             "wake_word": prefs.get("wake_word", config.wake_word),
+            "wake_word_threshold": _pref_float("wake_word_threshold", config.wake_word_threshold),
+            "wake_word_timeout": _pref_float("wake_word_timeout", config.wake_word_timeout),
             "llm_provider": prefs.get("llm_provider", config.llm_provider),
             "memory_enabled": _pref_bool("memory_enabled", config.memory_enabled),
+            "weather_default_city": prefs.get("weather_default_city", config.weather_default_city),
+            "reminders_enabled": _pref_bool("reminders_enabled", config.reminders_enabled),
+            "desktop_notifications_enabled": _pref_bool("desktop_notifications_enabled", config.desktop_notifications_enabled),
+            "voice_notifications_enabled": _pref_bool("voice_notifications_enabled", config.voice_notifications_enabled),
         }
 
     def get_settings(self) -> dict[str, Any]:
@@ -202,6 +294,8 @@ class JarvisAssistant:
         result["gemini_model"] = self.config.gemini_model
         result["ollama_base_url"] = self.config.ollama_base_url
         result["ollama_model"] = self.config.ollama_model
+        result["timezone"] = self.config.timezone
+        result["stt_status"] = self.stt_manager.get_status()
         return result
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
@@ -209,13 +303,22 @@ class JarvisAssistant:
             "tts_rate",
             "tts_volume",
             "tts_voice",
+            "stt_mode",
             "stt_provider",
+            "offline_stt_provider",
+            "whisper_model",
             "stt_language",
             "mic_index",
             "wake_word_enabled",
             "wake_word",
+            "wake_word_threshold",
+            "wake_word_timeout",
             "llm_provider",
             "memory_enabled",
+            "weather_default_city",
+            "reminders_enabled",
+            "desktop_notifications_enabled",
+            "voice_notifications_enabled",
         }
         with self._settings_lock:
             for key, value in updates.items():
@@ -233,12 +336,43 @@ class JarvisAssistant:
                     val = str(value).strip() if value else None
                     self._settings[key] = val
                     self.memory_repo.set_preference(key, val or "")
-                elif key == "stt_provider":
+                elif key == "stt_mode":
                     val = str(value).strip().lower()
-                    if val in {"google", "faster-whisper"}:
+                    if val in {"online", "offline", "auto"}:
                         self._settings[key] = val
                         self.memory_repo.set_preference(key, val)
-                        self.stt = create_stt_provider(val)
+                        self.stt_manager.set_mode(val)
+                        if val == "offline":
+                            self.events.publish(EventType.OFFLINE_MODE_ACTIVE, {"active": True, "provider": self.stt_manager.offline_provider.name})
+                elif key == "offline_stt_provider":
+                    val = str(value).strip().lower()
+                    if val in {"faster-whisper", "openai-whisper"}:
+                        self._settings[key] = val
+                        self.memory_repo.set_preference(key, val)
+                        self.stt_manager.offline_provider = create_offline_stt_provider(
+                            val,
+                            model_size=str(self._settings["whisper_model"]),
+                            model_dir=self.config.whisper_model_dir,
+                            device=self.config.whisper_device,
+                            compute_type=self.config.whisper_compute_type,
+                        )
+                elif key == "whisper_model":
+                    val = str(value).strip().lower()
+                    if val in {"tiny", "base", "small", "medium"}:
+                        self._settings[key] = val
+                        self.memory_repo.set_preference(key, val)
+                        self.stt_manager.offline_provider = create_offline_stt_provider(
+                            str(self._settings["offline_stt_provider"]),
+                            model_size=val,
+                            model_dir=self.config.whisper_model_dir,
+                            device=self.config.whisper_device,
+                            compute_type=self.config.whisper_compute_type,
+                        )
+                elif key == "stt_provider":
+                    val = str(value).strip().lower()
+                    if val in {"google", "faster-whisper", "openai-whisper"}:
+                        self._settings[key] = val
+                        self.memory_repo.set_preference(key, val)
                 elif key == "stt_language":
                     val = str(value).strip()
                     if val:
@@ -261,6 +395,14 @@ class JarvisAssistant:
                     if val:
                         self._settings[key] = val
                         self.memory_repo.set_preference(key, val)
+                elif key == "wake_word_threshold":
+                    val = max(0.05, min(0.99, float(value)))
+                    self._settings[key] = val
+                    self.memory_repo.set_preference(key, str(val))
+                elif key == "wake_word_timeout":
+                    val = max(2.0, min(60.0, float(value)))
+                    self._settings[key] = val
+                    self.memory_repo.set_preference(key, str(val))
                 elif key == "llm_provider":
                     val = str(value).strip().lower()
                     if val in {"gemini", "ollama", "none"}:
@@ -272,6 +414,35 @@ class JarvisAssistant:
                     self._settings[key] = val
                     self.memory_repo.set_preference(key, str(val).lower())
                     self.context_manager.set_memory_enabled(val)
+                elif key == "weather_default_city":
+                    val = str(value).strip()
+                    if val:
+                        self._settings[key] = val
+                        self.memory_repo.set_preference(key, val)
+                        self.weather = WeatherService(
+                            default_city=val,
+                            default_timezone=self.config.timezone,
+                            cache_ttl_seconds=self.config.weather_cache_ttl,
+                        )
+                elif key == "reminders_enabled":
+                    val = bool(value)
+                    self._settings[key] = val
+                    self.memory_repo.set_preference(key, str(val).lower())
+                    self.reminders.enabled = val
+                    if val:
+                        self.reminders.start_scheduler()
+                    else:
+                        self.reminders.stop_scheduler()
+                elif key == "desktop_notifications_enabled":
+                    val = bool(value)
+                    self._settings[key] = val
+                    self.memory_repo.set_preference(key, str(val).lower())
+                    self.notifications.desktop_enabled = val
+                elif key == "voice_notifications_enabled":
+                    val = bool(value)
+                    self._settings[key] = val
+                    self.memory_repo.set_preference(key, str(val).lower())
+                    self.notifications.voice_enabled = val
 
             self.tts.update_settings(
                 rate=self._settings["tts_rate"],
@@ -281,8 +452,37 @@ class JarvisAssistant:
             self.wake_word.configure(
                 enabled=bool(self._settings["wake_word_enabled"]),
                 wake_word=str(self._settings["wake_word"]),
+                threshold=float(self._settings["wake_word_threshold"]),
+                activation_timeout=float(self._settings["wake_word_timeout"]),
+                mic_index=self._settings["mic_index"],
             )
         return self.get_settings()
+
+    def _on_stt_provider_change(self, provider: str, mode_used: str, reason: str) -> None:
+        self.events.publish(
+            EventType.STT_PROVIDER_CHANGED,
+            {"provider": provider, "mode": mode_used, "message": reason},
+        )
+        if mode_used == "offline":
+            self.events.publish(
+                EventType.OFFLINE_MODE_ACTIVE,
+                {"active": True, "provider": provider, "message": reason},
+            )
+
+    def _on_reminder_due(self, reminder: Reminder, is_missed: bool) -> None:
+        prefix = "Missed reminder" if is_missed else "Reminder"
+        self.events.publish(
+            EventType.REMINDER_DUE,
+            {**reminder.to_dict(), "missed": is_missed},
+        )
+        self.notifications.notify(
+            category="reminder",
+            title=prefix,
+            message=reminder.title,
+            dedupe_key=f"reminder:{reminder.id}:{reminder.due_at}",
+            speak=True,
+            desktop=True,
+        )
 
     def _set_state(self, state: AudioState, data: dict[str, Any] | None = None) -> None:
         self.state_machine.transition(state)
@@ -302,7 +502,18 @@ class JarvisAssistant:
             AudioState.WAKE_WORD_DETECTED,
             {"message": f"Wake word '{wake_word}' detected."},
         )
-        threading.Thread(target=self.listen_and_handle, kwargs={"speak_response": True}, daemon=True).start()
+        self.speak("Yes?", async_mode=False)
+
+        def _capture_and_resume() -> None:
+            try:
+                self.listen_and_handle(
+                    speak_response=True,
+                    timeout=self.wake_word.activation_timeout,
+                )
+            finally:
+                self.wake_word.resume()
+
+        threading.Thread(target=_capture_and_resume, daemon=True).start()
 
     def get_status(self) -> dict[str, Any]:
         mic_ok, mic_msg = self.audio_manager.check_microphone_available(self._settings.get("mic_index"))
@@ -318,15 +529,21 @@ class JarvisAssistant:
                 "enabled": ww_status.enabled,
                 "wake_word": ww_status.wake_word,
                 "backend": ww_status.backend,
+                "model": ww_status.model,
+                "threshold": ww_status.threshold,
                 "available": ww_status.available,
+                "initialized": ww_status.initialized,
                 "running": ww_status.running,
+                "paused": ww_status.paused,
                 "message": ww_status.message,
             },
+            "stt": self.stt_manager.get_status(),
             "llm": {
                 "provider": llm_info["provider"],
                 "model": llm_info["model"],
                 "gemini_configured": bool(self.config.gemini_api_key),
             },
+            "calendar": self.calendar.get_provider_status(),
             "pending_confirmations": [
                 p.to_public_dict() for p in self.tool_registry.confirmations.list_pending()
             ],
@@ -361,7 +578,7 @@ class JarvisAssistant:
             self.speak(message, async_mode=True)
         return message
 
-    def listen_once(self) -> TranscriptResult:
+    def listen_once(self, *, timeout: float | None = None) -> TranscriptResult:
         if not self._listening_lock.acquire(blocking=False):
             return TranscriptResult(
                 text="",
@@ -371,6 +588,7 @@ class JarvisAssistant:
                 error="Already listening for a command.",
             )
         self._is_listening = True
+        self.wake_word.pause()
         try:
             if self.tts.is_speaking:
                 self.stop_speaking()
@@ -379,17 +597,24 @@ class JarvisAssistant:
                 language=str(self._settings["stt_language"]),
                 mic_index=self._settings["mic_index"],
                 pause_threshold=self.config.stt_pause_threshold,
-                timeout=self.config.stt_timeout,
+                timeout=timeout if timeout is not None else self.config.stt_timeout,
                 phrase_time_limit=self.config.stt_phrase_time_limit,
             )
+            if result.fallback_notice:
+                self.events.publish(EventType.WARNING, {"message": result.fallback_notice})
             if result.ok:
                 self._set_state(
                     AudioState.PROCESSING,
-                    {"query": result.text, "confidence": result.confidence},
+                    {
+                        "query": result.text,
+                        "confidence": result.confidence,
+                        "provider": result.provider,
+                        "mode_used": result.mode_used,
+                    },
                 )
             elif result.status == "silence":
                 self._set_state(AudioState.IDLE, {"message": "No speech detected."})
-            elif result.status in {"network_error", "device_error", "unavailable"}:
+            elif result.status in {"network_error", "device_error", "unavailable", "unsupported_language"}:
                 self._set_state(AudioState.ERROR, {"message": result.error or "Audio error."})
                 self._set_state(AudioState.IDLE, {"message": "Jarvis is ready..."})
             else:
@@ -398,9 +623,10 @@ class JarvisAssistant:
         finally:
             self._is_listening = False
             self._listening_lock.release()
+            self.wake_word.resume()
 
-    def listen_and_handle(self, *, speak_response: bool = True) -> AssistantResponse | None:
-        transcript = self.listen_once()
+    def listen_and_handle(self, *, speak_response: bool = True, timeout: float | None = None) -> AssistantResponse | None:
+        transcript = self.listen_once(timeout=timeout)
         if not transcript.ok:
             return None
         return self.handle_text_message(transcript.text, speak_response=speak_response, emit_processing=False)
@@ -491,6 +717,14 @@ class JarvisAssistant:
                 "data": result.data,
             },
         )
+        if result.tool_name == "get_weather" and result.success:
+            self.events.publish(EventType.WEATHER_UPDATED, result.data)
+        elif result.tool_name == "get_news" and result.success:
+            self.events.publish(EventType.NEWS_UPDATED, result.data)
+        elif result.tool_name == "create_reminder" and result.success:
+            self.events.publish(EventType.REMINDER_CREATED, result.data)
+        elif result.tool_name == "complete_reminder" and result.success:
+            self.events.publish(EventType.REMINDER_COMPLETED, result.data)
 
         if result.should_stop_speaking:
             self.stop_speaking()
@@ -651,9 +885,12 @@ class JarvisAssistant:
     def start_background_services(self) -> None:
         if self._settings.get("wake_word_enabled"):
             self.wake_word.start()
+        if self._settings.get("reminders_enabled"):
+            self.reminders.start_scheduler()
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        self.reminders.stop_scheduler()
         self.wake_word.stop()
         self.tts.shutdown()
         self.events.publish(EventType.EXIT, {"response": EXIT_MESSAGE})

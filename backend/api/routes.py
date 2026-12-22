@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from backend.core.assistant import JarvisAssistant
+from backend.core.event_manager import EventType
 from backend.core.exceptions import JarvisError, TTSInitializationError
 from backend.voice.speech_to_text import SUPPORTED_LANGUAGES
 
@@ -33,13 +34,56 @@ class SettingsUpdateRequest(BaseModel):
     tts_rate: int | None = Field(default=None, ge=50, le=400)
     tts_volume: float | None = Field(default=None, ge=0.0, le=1.0)
     tts_voice: str | None = None
+    stt_mode: str | None = None
     stt_provider: str | None = None
+    offline_stt_provider: str | None = None
+    whisper_model: str | None = None
     stt_language: str | None = None
     mic_index: int | None = Field(default=None, ge=0)
     wake_word_enabled: bool | None = None
     wake_word: str | None = None
+    wake_word_threshold: float | None = Field(default=None, ge=0.05, le=0.99)
+    wake_word_timeout: float | None = Field(default=None, ge=2.0, le=60.0)
     llm_provider: str | None = None
     memory_enabled: bool | None = None
+    weather_default_city: str | None = None
+    reminders_enabled: bool | None = None
+    desktop_notifications_enabled: bool | None = None
+    voice_notifications_enabled: bool | None = None
+
+
+class ReminderCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    due_at: str = Field(..., min_length=1)
+    description: str = Field(default="", max_length=1000)
+    recurrence_rule: str | None = None
+
+
+class ReminderUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+    due_at: str | None = None
+    recurrence_rule: str | None = None
+
+
+class ReminderSnoozeRequest(BaseModel):
+    minutes: int = Field(default=15, ge=1, le=1440)
+
+
+class CalendarEventCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    start_at: str = Field(..., min_length=1)
+    end_at: str | None = None
+    description: str = Field(default="", max_length=1000)
+    location: str = Field(default="", max_length=200)
+
+
+class CalendarEventUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    start_at: str | None = None
+    end_at: str | None = None
+    description: str | None = None
+    location: str | None = None
 
 
 class MemoryCreateRequest(BaseModel):
@@ -288,5 +332,158 @@ def create_api_router(assistant: JarvisAssistant) -> APIRouter:
             "available": st.available,
             "message": st.message,
         }
+
+    @router.get("/stt/status")
+    def stt_status() -> dict[str, Any]:
+        return assistant.stt_manager.get_status()
+
+    # --- Real-time intelligence ---
+    @router.get("/weather")
+    def get_weather(city: str | None = None, refresh: bool = False) -> dict[str, Any]:
+        report = assistant.weather.get_weather(city, use_cache=not refresh)
+        data = report.to_dict()
+        if report.success:
+            assistant.events.publish(EventType.WEATHER_UPDATED, data)
+        return data
+
+    @router.get("/news")
+    def get_news(category: str = "top", limit: int = 5, refresh: bool = False) -> dict[str, Any]:
+        report = assistant.news.get_headlines(category, limit=limit, use_cache=not refresh)
+        data = report.to_dict()
+        data["categories"] = assistant.news.supported_categories
+        if report.success:
+            assistant.events.publish(EventType.NEWS_UPDATED, data)
+        return data
+
+    @router.get("/briefing")
+    def get_briefing(city: str | None = None, news_category: str = "technology") -> dict[str, Any]:
+        user_name = assistant.memory_repo.get_preference("user_name")
+        return assistant.briefing.generate(
+            city=city,
+            news_category=news_category,
+            user_name=user_name,
+        ).to_dict()
+
+    # --- Calendar ---
+    @router.get("/calendar/status")
+    def calendar_status() -> dict[str, Any]:
+        return assistant.calendar.get_provider_status()
+
+    @router.get("/calendar")
+    def list_calendar(day_offset: int | None = None, search: str | None = None) -> dict[str, Any]:
+        if day_offset is not None:
+            events = assistant.calendar.list_events_for_day(day_offset)
+        else:
+            events = assistant.calendar.list_events(search=search, limit=50)
+        return {
+            "timezone": assistant.calendar.timezone,
+            "events": [e.to_dict() for e in events],
+        }
+
+    @router.post("/calendar")
+    def create_calendar_event(payload: CalendarEventCreateRequest) -> dict[str, Any]:
+        try:
+            event = assistant.calendar.create_event(
+                title=payload.title,
+                start_at=payload.start_at,
+                end_at=payload.end_at,
+                description=payload.description,
+                location=payload.location,
+            )
+            data = event.to_dict()
+            assistant.events.publish(EventType.CALENDAR_UPDATED, data)
+            return data
+        except JarvisError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+
+    @router.put("/calendar/{event_id}")
+    def update_calendar_event(event_id: int, payload: CalendarEventUpdateRequest) -> dict[str, Any]:
+        try:
+            updated = assistant.calendar.update_event(
+                event_id,
+                title=payload.title,
+                start_at=payload.start_at,
+                end_at=payload.end_at,
+                description=payload.description,
+                location=payload.location,
+            )
+        except JarvisError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Calendar event not found.")
+        data = updated.to_dict()
+        assistant.events.publish(EventType.CALENDAR_UPDATED, data)
+        return data
+
+    @router.delete("/calendar/{event_id}")
+    def delete_calendar_event(event_id: int) -> dict[str, Any]:
+        deleted = assistant.calendar.delete_event(event_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Calendar event not found.")
+        assistant.events.publish(EventType.CALENDAR_UPDATED, {"deleted": True, "id": event_id})
+        return {"deleted": True, "id": event_id}
+
+    # --- Reminders ---
+    @router.get("/reminders")
+    def list_reminders(status: str | None = None) -> dict[str, Any]:
+        items = assistant.reminders.list_reminders(status=status)
+        return {
+            "enabled": assistant.reminders.enabled,
+            "reminders": [r.to_dict() for r in items],
+        }
+
+    @router.post("/reminders")
+    def create_reminder(payload: ReminderCreateRequest) -> dict[str, Any]:
+        try:
+            rem = assistant.reminders.create_reminder(
+                title=payload.title,
+                due_at=payload.due_at,
+                description=payload.description,
+                recurrence_rule=payload.recurrence_rule,
+            )
+            data = rem.to_dict()
+            assistant.events.publish(EventType.REMINDER_CREATED, data)
+            return data
+        except JarvisError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+
+    @router.put("/reminders/{reminder_id}")
+    def update_reminder(reminder_id: int, payload: ReminderUpdateRequest) -> dict[str, Any]:
+        try:
+            updated = assistant.reminders.update_reminder(
+                reminder_id,
+                title=payload.title,
+                description=payload.description,
+                due_at=payload.due_at,
+                recurrence_rule=payload.recurrence_rule,
+            )
+        except JarvisError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Reminder not found.")
+        return updated.to_dict()
+
+    @router.post("/reminders/{reminder_id}/complete")
+    def complete_reminder(reminder_id: int) -> dict[str, Any]:
+        done = assistant.reminders.complete_reminder(reminder_id)
+        if done is None:
+            raise HTTPException(status_code=404, detail="Reminder not found.")
+        data = done.to_dict()
+        assistant.events.publish(EventType.REMINDER_COMPLETED, data)
+        return data
+
+    @router.post("/reminders/{reminder_id}/snooze")
+    def snooze_reminder(reminder_id: int, payload: ReminderSnoozeRequest) -> dict[str, Any]:
+        snoozed = assistant.reminders.snooze_reminder(reminder_id, minutes=payload.minutes)
+        if snoozed is None:
+            raise HTTPException(status_code=404, detail="Reminder not found.")
+        return snoozed.to_dict()
+
+    @router.delete("/reminders/{reminder_id}")
+    def delete_reminder(reminder_id: int) -> dict[str, Any]:
+        deleted = assistant.reminders.delete_reminder(reminder_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Reminder not found.")
+        return {"deleted": True, "id": reminder_id}
 
     return router

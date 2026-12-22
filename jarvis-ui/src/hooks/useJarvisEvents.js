@@ -7,6 +7,7 @@ const KNOWN_STATES = new Set([
   "idle",
   "wake_word_detected",
   "listening",
+  "transcribing",
   "processing",
   "thinking",
   "speaking",
@@ -37,18 +38,20 @@ function normalizeEvent(raw) {
   return null;
 }
 
-export function useJarvisEvents({ onMessage, onStreamChunk, onToolEvent } = {}) {
+export function useJarvisEvents({ onMessage, onStreamChunk, onToolEvent, onIntelEvent } = {}) {
   const [connected, setConnected] = useState(false);
   const [assistantState, setAssistantState] = useState("idle");
   const [statusMessage, setStatusMessage] = useState("Jarvis is ready...");
   const [userQuery, setUserQuery] = useState("");
   const [pendingConfirmation, setPendingConfirmation] = useState(null);
   const [lastError, setLastError] = useState(null);
+  const [notification, setNotification] = useState(null);
+  const [offlineActive, setOfflineActive] = useState(false);
 
-  const callbacksRef = useRef({ onMessage, onStreamChunk, onToolEvent });
+  const callbacksRef = useRef({ onMessage, onStreamChunk, onToolEvent, onIntelEvent });
   useEffect(() => {
-    callbacksRef.current = { onMessage, onStreamChunk, onToolEvent };
-  }, [onMessage, onStreamChunk, onToolEvent]);
+    callbacksRef.current = { onMessage, onStreamChunk, onToolEvent, onIntelEvent };
+  }, [onMessage, onStreamChunk, onToolEvent, onIntelEvent]);
 
   useEffect(() => {
     let source = null;
@@ -120,6 +123,42 @@ export function useJarvisEvents({ onMessage, onStreamChunk, onToolEvent } = {}) 
           return;
         }
 
+        if (type === "stt_provider_changed") {
+          setStatusMessage(data.message || `STT switched to ${data.provider}.`);
+          setOfflineActive(data.mode === "offline");
+          return;
+        }
+
+        if (type === "offline_mode_active") {
+          setOfflineActive(Boolean(data.active));
+          return;
+        }
+
+        if (type === "notification") {
+          setNotification({ title: data.title, message: data.message, category: data.category, timestamp });
+          return;
+        }
+
+        if (
+          type === "weather_updated" ||
+          type === "news_updated" ||
+          type === "calendar_updated" ||
+          type === "reminder_created" ||
+          type === "reminder_due" ||
+          type === "reminder_completed"
+        ) {
+          callbacksRef.current.onIntelEvent?.(type, data);
+          if (type === "reminder_due") {
+            setNotification({
+              title: data.missed ? "Missed Reminder" : "Reminder Due",
+              message: data.title || "",
+              category: "reminder",
+              timestamp,
+            });
+          }
+          return;
+        }
+
         if (KNOWN_STATES.has(type)) {
           setAssistantState(type);
         }
@@ -132,6 +171,8 @@ export function useJarvisEvents({ onMessage, onStreamChunk, onToolEvent } = {}) 
           setStatusMessage(data.message || "Listening...");
           setUserQuery("");
           setLastError(null);
+        } else if (type === "transcribing") {
+          setStatusMessage(data.message || "Transcribing...");
         } else if (type === "processing") {
           setUserQuery(data.query || "");
           setStatusMessage("Processing command...");
@@ -181,5 +222,8 @@ export function useJarvisEvents({ onMessage, onStreamChunk, onToolEvent } = {}) 
     pendingConfirmation,
     clearPendingConfirmation: () => setPendingConfirmation(null),
     lastError,
+    notification,
+    clearNotification: () => setNotification(null),
+    offlineActive,
   };
 }

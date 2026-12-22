@@ -58,12 +58,20 @@ export default function SettingsPanel({ open, onClose, onSave, busy }) {
       tts_rate: Number(settings.tts_rate),
       tts_volume: Number(settings.tts_volume),
       tts_voice: settings.tts_voice || "",
+      stt_mode: settings.stt_mode || "auto",
+      offline_stt_provider: settings.offline_stt_provider || "faster-whisper",
+      whisper_model: settings.whisper_model || "base",
       stt_language: settings.stt_language,
       mic_index: settings.mic_index === "" || settings.mic_index === null ? null : Number(settings.mic_index),
       wake_word_enabled: Boolean(settings.wake_word_enabled),
       wake_word: settings.wake_word,
+      wake_word_threshold: Number(settings.wake_word_threshold ?? 0.5),
+      wake_word_timeout: Number(settings.wake_word_timeout ?? 8),
       llm_provider: settings.llm_provider,
       memory_enabled: Boolean(settings.memory_enabled),
+      weather_default_city: settings.weather_default_city || "Mumbai",
+      desktop_notifications_enabled: Boolean(settings.desktop_notifications_enabled),
+      voice_notifications_enabled: Boolean(settings.voice_notifications_enabled),
     };
     await onSave(payload);
     onClose();
@@ -168,6 +176,69 @@ export default function SettingsPanel({ open, onClose, onSave, busy }) {
               </label>
 
               <label>
+                <span>STT Mode</span>
+                <select
+                  value={settings.stt_mode || "auto"}
+                  onChange={(e) => updateField("stt_mode", e.target.value)}
+                >
+                  <option value="auto">Auto (Online → Offline fallback)</option>
+                  <option value="online">Online Only (Google)</option>
+                  <option value="offline">Offline Only (Local Whisper)</option>
+                </select>
+                {settings.stt_status && (
+                  <small className={settings.stt_status.offline_ready ? "hint-ok" : "hint-warn"}>
+                    Offline: {settings.stt_status.offline?.message}
+                  </small>
+                )}
+              </label>
+
+              <label>
+                <span>Offline STT Engine</span>
+                <select
+                  value={settings.offline_stt_provider || "faster-whisper"}
+                  onChange={(e) => updateField("offline_stt_provider", e.target.value)}
+                >
+                  <option value="faster-whisper">faster-whisper</option>
+                  <option value="openai-whisper">openai-whisper (local cache)</option>
+                </select>
+              </label>
+
+              <label>
+                <span>Whisper Model Size</span>
+                <select
+                  value={settings.whisper_model || "base"}
+                  onChange={(e) => updateField("whisper_model", e.target.value)}
+                >
+                  <option value="tiny">tiny (fastest)</option>
+                  <option value="base">base (balanced)</option>
+                  <option value="small">small (higher accuracy)</option>
+                  <option value="medium">medium (heaviest)</option>
+                </select>
+              </label>
+
+              <label>
+                <span>Default Weather City</span>
+                <input
+                  type="text"
+                  className="chat-input"
+                  value={settings.weather_default_city || "Mumbai"}
+                  onChange={(e) => updateField("weather_default_city", e.target.value)}
+                />
+              </label>
+
+              <label>
+                <span>Wake-Word Threshold: {Number(settings.wake_word_threshold ?? 0.5).toFixed(2)}</span>
+                <input
+                  type="range"
+                  min="0.1"
+                  max="0.95"
+                  step="0.05"
+                  value={settings.wake_word_threshold ?? 0.5}
+                  onChange={(e) => updateField("wake_word_threshold", e.target.value)}
+                />
+              </label>
+
+              <label>
                 <span>Volume: {Math.round(Number(settings.tts_volume) * 100)}%</span>
                 <input
                   type="range"
@@ -200,6 +271,24 @@ export default function SettingsPanel({ open, onClose, onSave, busy }) {
                   onChange={(e) => updateField("memory_enabled", e.target.checked)}
                 />
                 <span>Enable Persistent SQLite Memory</span>
+              </label>
+
+              <label className="inline-toggle">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.desktop_notifications_enabled)}
+                  onChange={(e) => updateField("desktop_notifications_enabled", e.target.checked)}
+                />
+                <span>Enable Desktop Notifications</span>
+              </label>
+
+              <label className="inline-toggle">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.voice_notifications_enabled)}
+                  onChange={(e) => updateField("voice_notifications_enabled", e.target.checked)}
+                />
+                <span>Enable Voice Reminder Alerts</span>
               </label>
             </div>
 

@@ -71,4 +71,44 @@ export const jarvisApi = {
   deleteMemory: (memoryId) =>
     request(`/api/memories/${memoryId}`, { method: "DELETE" }),
   getLlmStatus: () => request("/api/llm/status"),
+  getSttStatus: () => request("/api/stt/status"),
+
+  // Real-time intelligence
+  getWeather: (city = "", refresh = false) => {
+    const params = new URLSearchParams();
+    if (city) params.set("city", city);
+    if (refresh) params.set("refresh", "true");
+    return request(`/api/weather?${params.toString()}`);
+  },
+  getNews: (category = "top", limit = 5, refresh = false) => {
+    const params = new URLSearchParams({ category, limit: String(limit) });
+    if (refresh) params.set("refresh", "true");
+    return request(`/api/news?${params.toString()}`);
+  },
+  getBriefing: (city = "", newsCategory = "technology") => {
+    const params = new URLSearchParams({ news_category: newsCategory });
+    if (city) params.set("city", city);
+    return request(`/api/briefing?${params.toString()}`);
+  },
+  getCalendar: (dayOffset = null) => {
+    const qs = dayOffset !== null ? `?day_offset=${dayOffset}` : "";
+    return request(`/api/calendar${qs}`);
+  },
+  getCalendarStatus: () => request("/api/calendar/status"),
+  createCalendarEvent: (payload) =>
+    request("/api/calendar", { method: "POST", body: JSON.stringify(payload) }),
+  deleteCalendarEvent: (id) =>
+    request(`/api/calendar/${id}`, { method: "DELETE" }),
+  getReminders: () => request("/api/reminders"),
+  createReminder: (payload) =>
+    request("/api/reminders", { method: "POST", body: JSON.stringify(payload) }),
+  completeReminder: (id) =>
+    request(`/api/reminders/${id}/complete`, { method: "POST" }),
+  snoozeReminder: (id, minutes = 15) =>
+    request(`/api/reminders/${id}/snooze`, {
+      method: "POST",
+      body: JSON.stringify({ minutes }),
+    }),
+  deleteReminder: (id) =>
+    request(`/api/reminders/${id}`, { method: "DELETE" }),
 };

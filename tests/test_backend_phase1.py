@@ -64,6 +64,9 @@ class FakeSTT(BaseSTTProvider):
     def __init__(self, result: TranscriptResult) -> None:
         self._result = result
 
+    def transcribe_audio(self, audio_data, *, language="en-IN"):
+        return self._result
+
     def listen_and_transcribe(self, **kwargs):
         return self._result
 
@@ -74,6 +77,9 @@ class FakeSTT(BaseSTTProvider):
 class UnavailableWakeWord(BaseWakeWordDetector):
     backend_name = "openwakeword"
 
+    def initialize(self):
+        return False, "openWakeWord not installed"
+
     def is_available(self):
         return False, "openWakeWord not installed"
 
@@ -82,6 +88,15 @@ class UnavailableWakeWord(BaseWakeWordDetector):
 
     def stop(self):
         return None
+
+    def detect(self, audio_chunk):
+        return 0.0
+
+    def reset(self):
+        return None
+
+    def get_status(self):
+        return {"backend": "openwakeword", "model": "hey_jarvis", "initialized": False, "last_error": None}
 
 
 def _make_mock_tts() -> TextToSpeechService:

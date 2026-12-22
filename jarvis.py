@@ -1,4 +1,5 @@
 import pyttsx3
+import platform
 import datetime
 import speech_recognition as sr
 import wikipedia
@@ -79,12 +80,43 @@ threading.Thread(target=start_sse_server, daemon=True).start()
 # Initialize TTS engine
 def speak(text):
     send_ui_event("speaking", response=text)
-    engine = pyttsx3.init('sapi5')
-    voices = engine.getProperty('voices')
-    engine.setProperty('voice', voices[0].id) 
-    engine.setProperty('rate', 180)
+
+    system = platform.system()
+
+    if system == "Windows":
+        engine = pyttsx3.init("sapi5")
+    elif system == "Darwin":
+        engine = pyttsx3.init("nsss")
+    else:
+        engine = pyttsx3.init()
+
+    voices = engine.getProperty("voices")
+
+    # Choose a British male voice where available
+    selected_voice = None
+
+    for voice in voices:
+        name = voice.name.lower()
+        voice_id = voice.id.lower()
+
+        if ("british" in name or
+            "english (united kingdom)" in name or
+            "en-gb" in voice_id or
+            "daniel" in name):
+            selected_voice = voice
+            break
+
+    if selected_voice:
+        engine.setProperty("voice", selected_voice.id)
+    elif voices:
+        engine.setProperty("voice", voices[0].id)
+
+    engine.setProperty("rate", 170)
+    engine.setProperty("volume", 1.0)
+
     engine.say(text)
     engine.runAndWait()
+
     send_ui_event("idle")
 
 #for greeting me
